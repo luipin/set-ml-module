@@ -9,8 +9,11 @@ from src.data.set_card_data_pipeline import (
     SetCardDataset,
     SetCardDataModule,
     LABEL_MAPS,
+    discover_images,
+    extract_card_key,
+    worker_init_fn,
 )
-from src.utils.augmentations import get_val_transforms
+from src.utils.augmentations import DEFAULT_IMG_SIZE, get_val_transforms
 
 
 # ---------------------------------------------------------------------------
@@ -166,8 +169,8 @@ class TestSetCardDatasetOutputs:
         path = _write_card_image(tmp_path, "red_diamond_1_solid.jpg")
         ds = SetCardDataset([str(path)], transform=get_val_transforms())
         image, _ = ds[0]
-        # get_val_transforms resizes to 224x224 and converts to tensor
-        assert image.shape == (3, 224, 224)
+        # get_val_transforms preserves aspect ratio and pads to DEFAULT_IMG_SIZE (256x256)
+        assert image.shape == (3, DEFAULT_IMG_SIZE, DEFAULT_IMG_SIZE)
 
     def test_image_tensor_dtype(self, tmp_path):
         path = _write_card_image(tmp_path, "red_diamond_1_solid.jpg")
@@ -228,7 +231,7 @@ class TestSetCardDataModule:
         dm.setup()
         batch = next(iter(dm.train_dataloader()))
         images, labels = batch
-        assert images.shape[1:] == (3, 224, 224)
+        assert images.shape[1:] == (3, DEFAULT_IMG_SIZE, DEFAULT_IMG_SIZE)
         for feature in ("color", "shape", "number", "shading"):
             assert labels[feature].shape == (images.shape[0],)
             assert labels[feature].dtype == torch.long
@@ -239,6 +242,74 @@ class TestSetCardDataModule:
         dm.setup()
         batch = next(iter(dm.val_dataloader()))
         images, labels = batch
-        assert images.shape[1:] == (3, 224, 224)
+        assert images.shape[1:] == (3, DEFAULT_IMG_SIZE, DEFAULT_IMG_SIZE)
         for feature in ("color", "shape", "number", "shading"):
             assert labels[feature].shape == (images.shape[0],)
+
+    def test_offline_augmented_grouped_split_has_zero_leakage(self, tmp_path):
+        """Offline augmented copies of the same base card must never split across train and val."""
+        combos = [
+            ("red", "diamond", "1", "solid"),
+            ("green", "squiggle", "2", "striped"),
+            ("purple", "oval", "3", "open"),
+            ("red", "oval", "2", "open"),
+            ("green", "diamond", "3", "solid"),
+            ("purple", "squiggle", "1", "striped"),
+            ("red", "squiggle", "3", "open"),
+            ("green", "oval", "1", "solid"),
+            ("purple", "diamond", "2", "open"),
+            ("red", "diamond", "2", "striped"),
+        ]
+        for color, shape, number, shading in combos:
+            for k in range(5):
+                _write_card_image(tmp_path, f"{color}_{shape}_{number}_{shading}_aug_{k:04d}.jpg")
+
+        dm = SetCardDataModule(data_dir=str(tmp_path), batch_size=4, num_workers=0)
+        dm.setup()
+        train_keys = {extract_card_key(p) for p in dm.train_dataset.image_paths}
+        val_keys = {extract_card_key(p) for p in dm.val_dataset.image_paths}
+        assert train_keys.isdisjoint(val_keys), "Card identity leaked between train and val!"
+        assert len(train_keys) + len(val_keys) == len(combos)
+
+    def test_offline_preaugmented_avoids_double_augmentation(self, tmp_path):
+        """Auto-detected pre-augmented data must use deterministic val transforms on train."""
+        for k in range(3):
+            _write_card_image(tmp_path, f"red_diamond_1_solid_aug_{k:04d}.jpg")
+            _write_card_image(tmp_path, f"green_oval_2_striped_aug_{k:04d}.jpg")
+        dm = SetCardDataModule(data_dir=str(tmp_path), batch_size=4, num_workers=0)
+        dm.setup()
+        # Deterministic transform produces identical tensors on repeated __getitem__ calls
+        t1, _ = dm.train_dataset[0]
+        t2, _ = dm.train_dataset[0]
+        assert torch.allclose(t1, t2)
+
+    def test_explicit_val_dir_uses_all_train_images(self, tmp_path):
+        train_dir = tmp_path / "train"
+        val_dir = tmp_path / "val"
+        train_dir.mkdir()
+        val_dir.mkdir()
+        _make_seed_images(train_dir, n=10)
+        _make_seed_images(val_dir, n=3)
+        dm = SetCardDataModule(
+            data_dir=str(train_dir), val_dir=str(val_dir), batch_size=4, num_workers=0
+        )
+        dm.setup()
+        assert len(dm.train_dataset) == 10
+        assert len(dm.val_dataset) == 3
+
+    def test_case_insensitive_image_discovery(self, tmp_path):
+        _write_card_image(tmp_path, "red_diamond_1_solid.JPG")
+        _write_card_image(tmp_path, "green_oval_2_striped.JPEG")
+        _write_card_image(tmp_path, "purple_squiggle_3_open.PNG")
+        found = discover_images(str(tmp_path))
+        assert len(found) == 3
+        assert found == sorted(found)
+
+    def test_worker_init_fn_produces_distinct_seeds(self):
+        torch.manual_seed(123)
+        worker_init_fn(0)
+        a = np.random.rand()
+        torch.manual_seed(123)
+        worker_init_fn(1)
+        b = np.random.rand()
+        assert a != b

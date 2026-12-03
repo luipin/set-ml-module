@@ -72,8 +72,8 @@ class TestExportTorchscript:
         assert isinstance(result, torch.jit.ScriptModule)
 
     def test_bad_example_input_shape_raises(self, model, tmp_pt):
-        bad = torch.randn(1, 1, 224, 224)  # wrong channel count
-        with pytest.raises(ValueError, match="224, 224"):
+        bad = torch.randn(1, 1, 256, 256)  # wrong channel count
+        with pytest.raises(ValueError, match="H, W"):
             export_model(model, output_path=str(tmp_pt), example_input=bad)
 
     def test_output_matches_original_model(self, model, tmp_pt):

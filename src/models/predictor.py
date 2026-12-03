@@ -6,7 +6,7 @@ from pathlib import Path
 
 from src.data.set_card_data_pipeline import LABEL_MAPS
 from src.models.multi_head_resnet import MultiHeadResNet, FEATURE_NAMES
-from src.utils.augmentations import get_val_transforms
+from src.utils.augmentations import DEFAULT_IMG_SIZE, get_val_transforms
 
 # Invert LABEL_MAPS so we can convert integer predictions back to human-readable strings.
 # e.g. INVERSE_LABEL_MAPS['color'][0] -> 'red'
@@ -16,68 +16,53 @@ INVERSE_LABEL_MAPS = {
 }
 
 
-def predict(model: MultiHeadResNet, image) -> dict:
+def predict(
+    model: MultiHeadResNet,
+    image,
+    img_size: int = DEFAULT_IMG_SIZE,
+    use_white_balance: bool = True,
+    tta: bool = False,
+) -> dict:
     """Runs inference on a single Set card image and returns human-readable predictions.
 
-    Applies the same validation preprocessing pipeline used during training
-    (resize to 224×224, ImageNet normalization), then runs a forward pass and
-    converts the raw logits to softmax probabilities. The highest-probability
-    class is reported as the prediction, and its probability is the confidence.
+    Applies the same deterministic validation preprocessing pipeline used during training
+    (aspect-preserving resize + pad, optional CardWhiteBalance, ImageNet normalization).
+    When ``tta=True``, averages logits across 0° and 180° views for extra robustness
+    under asymmetric shadows or glare.
 
     Args:
-        model: A trained ``MultiHeadResNet`` instance. The model is automatically
-            moved to eval mode and no gradients are computed during inference.
-        image: The card image to classify. Accepted formats:
-
-            * ``str`` or ``pathlib.Path`` — path to a JPEG/PNG file on disk.
-            * ``numpy.ndarray`` — an HxWx3 RGB or BGR uint8 array. If the
-              array appears to be BGR (as returned by ``cv2.imread``), convert
-              it to RGB before passing it in, or pass a file path instead.
+        model: A trained ``MultiHeadResNet`` instance.
+        image: File path (``str``/``Path``) or HxWx3 RGB uint8 numpy array.
+        img_size: Target input resolution (must match training; default 256).
+        use_white_balance: Whether to apply ``CardWhiteBalance`` preprocessing.
+        tta: If True, average logits over 0° and 180° rotations (Test-Time Augmentation).
 
     Returns:
-        A JSON-serializable dict with one key per Set card feature. Each value
-        is itself a dict with two fields::
-
-            {
-                "color":   {"prediction": "red",     "confidence": 0.97},
-                "shape":   {"prediction": "diamond", "confidence": 0.88},
-                "number":  {"prediction": "2",       "confidence": 0.95},
-                "shading": {"prediction": "solid",   "confidence": 0.91},
-            }
-
-        ``prediction`` is the human-readable label string.
-        ``confidence`` is a float in [0, 1] rounded to four decimal places.
-
-    Raises:
-        FileNotFoundError: If ``image`` is a path and the file does not exist.
-        ValueError: If ``image`` is a numpy array with an unexpected shape, or
-            if the file at the given path cannot be decoded by OpenCV.
-
-    Example::
-
-        model = MultiHeadResNet.load_from_checkpoint("checkpoints/best.ckpt")
-        result = predict(model, "data/raw/red_diamond_1_solid.jpg")
-        print(result["color"]["prediction"])   # "red"
-        print(result["color"]["confidence"])   # 0.9734
+        JSON-serializable dict mapping each feature to ``{"prediction": str, "confidence": float}``.
     """
     # --- 1. Load and preprocess ---
-    transform = get_val_transforms()
-    tensor = transform(image=_load_image(image))["image"]  # shape: (3, 224, 224)
-    batch = tensor.unsqueeze(0)  # shape: (1, 3, 224, 224)
+    img_rgb = _load_image(image)
+    transform = get_val_transforms(img_size=img_size, use_white_balance=use_white_balance)
+    tensor = transform(image=img_rgb)["image"]
+    batch = tensor.unsqueeze(0)
 
-    # --- 3. Inference ---
-    # Determine the device the model lives on and move the input there.
+    # --- 2. Inference ---
     device = next(model.parameters()).device
     batch = batch.to(device)
 
     model.eval()
     with torch.no_grad():
-        logits = model(batch)  # dict[str, Tensor(1, 3)]
+        logits = model(batch)
+        if tta:
+            img_180 = np.rot90(img_rgb, 2).copy()
+            batch_180 = transform(image=img_180)["image"].unsqueeze(0).to(device)
+            logits_180 = model(batch_180)
+            logits = {f: 0.5 * (logits[f] + logits_180[f]) for f in FEATURE_NAMES}
 
-    # --- 4. Convert logits -> probabilities -> result dict ---
+    # --- 3. Convert logits -> probabilities -> result dict ---
     result = {}
     for feature in FEATURE_NAMES:
-        probs = F.softmax(logits[feature], dim=1)  # (1, 3)
+        probs = F.softmax(logits[feature], dim=1)
         confidence, class_idx = probs.max(dim=1)
         label = INVERSE_LABEL_MAPS[feature][class_idx.item()]
         result[feature] = {
@@ -89,18 +74,7 @@ def predict(model: MultiHeadResNet, image) -> dict:
 
 
 def _load_image(image) -> np.ndarray:
-    """Loads and validates a single image into an HxWx3 RGB numpy array.
-
-    Args:
-        image: A file path (str/Path) or an HxWx3 numpy array.
-
-    Returns:
-        HxWx3 RGB uint8 numpy array.
-
-    Raises:
-        FileNotFoundError: If the path does not exist.
-        ValueError: If the image cannot be decoded or has wrong shape.
-    """
+    """Loads and validates a single image into an HxWx3 RGB numpy array."""
     if isinstance(image, (str, Path)):
         path = str(image)
         if not Path(path).exists():
@@ -122,67 +96,59 @@ def _load_image(image) -> np.ndarray:
         )
 
 
-def predict_batch(model: MultiHeadResNet, images: list) -> list[dict]:
-    """Runs inference on a batch of Set card images in a single forward pass.
-
-    More efficient than calling ``predict()`` in a loop because all images
-    share one GPU/CPU kernel launch and one matrix multiplication per head.
-    The speedup is most pronounced on GPU where kernel launch overhead
-    dominates single-image latency.
+def predict_batch(
+    model: MultiHeadResNet,
+    images: list,
+    img_size: int = DEFAULT_IMG_SIZE,
+    use_white_balance: bool = True,
+    tta: bool = False,
+    batch_size: int = 64,
+) -> list[dict]:
+    """Runs chunked batch inference on a list of Set card images.
 
     Args:
         model: A trained ``MultiHeadResNet`` instance.
-        images: A list of images. Each element may be a file path (str/Path)
-            or an HxWx3 RGB numpy array — the same formats accepted by
-            ``predict()``.
+        images: List of file paths (``str``/``Path``) or HxWx3 RGB uint8 numpy arrays.
+        img_size: Target input resolution (must match training; default 256).
+        use_white_balance: Whether to apply ``CardWhiteBalance`` preprocessing.
+        tta: If True, average logits over 0° and 180° rotations.
+        batch_size: Maximum number of images processed per forward pass chunk.
 
     Returns:
-        A list of prediction dicts, one per input image, in the same order as
-        ``images``. Each dict has the same structure as ``predict()``::
-
-            [
-                {"color": {"prediction": "red", "confidence": 0.97}, ...},
-                {"color": {"prediction": "green", "confidence": 0.91}, ...},
-            ]
-
-    Raises:
-        ValueError: If ``images`` is empty.
-        FileNotFoundError: If any path in ``images`` does not exist.
-
-    Example::
-
-        paths = glob.glob("data/raw/*.jpg")
-        results = predict_batch(model, paths)
-        for path, result in zip(paths, results):
-            print(path, result["color"]["prediction"])
+        List of prediction dicts, one per input image, in input order.
     """
     if not images:
         raise ValueError("images list must not be empty.")
 
-    transform = get_val_transforms()
+    transform = get_val_transforms(img_size=img_size, use_white_balance=use_white_balance)
     device = next(model.parameters()).device
-
-    # Preprocess all images and stack into a single (B, 3, 224, 224) tensor.
-    tensors = [transform(image=_load_image(img))["image"] for img in images]
-    batch = torch.stack(tensors).to(device)  # (B, 3, 224, 224)
-
     model.eval()
-    with torch.no_grad():
-        logits = model(batch)  # dict[str, Tensor(B, 3)]
 
-    # Unpack batch dimension: produce one result dict per image.
-    B = batch.shape[0]
     results = []
-    for i in range(B):
-        result = {}
-        for feature in FEATURE_NAMES:
-            probs = F.softmax(logits[feature][i], dim=0)  # (3,)
-            confidence, class_idx = probs.max(dim=0)
-            label = INVERSE_LABEL_MAPS[feature][class_idx.item()]
-            result[feature] = {
-                "prediction": label,
-                "confidence": round(confidence.item(), 4),
-            }
-        results.append(result)
+    for start in range(0, len(images), batch_size):
+        chunk = images[start:start + batch_size]
+        rgb_imgs = [_load_image(img) for img in chunk]
+        tensors = [transform(image=im)["image"] for im in rgb_imgs]
+        batch = torch.stack(tensors).to(device)
+
+        with torch.no_grad():
+            logits = model(batch)
+            if tta:
+                tensors_180 = [transform(image=np.rot90(im, 2).copy())["image"] for im in rgb_imgs]
+                batch_180 = torch.stack(tensors_180).to(device)
+                logits_180 = model(batch_180)
+                logits = {f: 0.5 * (logits[f] + logits_180[f]) for f in FEATURE_NAMES}
+
+        for i in range(batch.shape[0]):
+            result = {}
+            for feature in FEATURE_NAMES:
+                probs = F.softmax(logits[feature][i], dim=0)
+                confidence, class_idx = probs.max(dim=0)
+                label = INVERSE_LABEL_MAPS[feature][class_idx.item()]
+                result[feature] = {
+                    "prediction": label,
+                    "confidence": round(confidence.item(), 4),
+                }
+            results.append(result)
 
     return results

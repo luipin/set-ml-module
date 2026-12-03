@@ -34,12 +34,22 @@ class PerfectMatchAccuracy(torchmetrics.Metric):
             target: Dict mapping feature name to a (B,) tensor of ground-truth class indices.
                     Must have the same keys and batch size as preds.
         """
-        pred_stack   = torch.stack(list(preds.values()),  dim=1)  # (B, num_tasks)
-        target_stack = torch.stack(list(target.values()), dim=1)  # (B, num_tasks)
-        perfect = (pred_stack == target_stack).all(dim=1)         # (B,) bool
+        if set(preds.keys()) != set(target.keys()):
+            raise ValueError(
+                f"Mismatched feature keys between preds ({sorted(preds.keys())}) "
+                f"and target ({sorted(target.keys())})."
+            )
+        if not preds:
+            return
+        keys = sorted(preds.keys())
+        pred_stack   = torch.stack([preds[k] for k in keys],  dim=1)  # (B, num_tasks)
+        target_stack = torch.stack([target[k] for k in keys], dim=1)  # (B, num_tasks)
+        perfect = (pred_stack == target_stack).all(dim=1)             # (B,) bool
         self.correct += perfect.sum()
         self.total   += perfect.shape[0]
 
     def compute(self) -> torch.Tensor:
         """Returns the fraction of samples where all features were predicted correctly."""
+        if self.total == 0:
+            return torch.tensor(0.0, device=self.correct.device)
         return self.correct.float() / self.total
